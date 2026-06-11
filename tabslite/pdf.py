@@ -5,12 +5,14 @@ n-columns-per-page layout. Long lines are wrapped to the column width while
 keeping each chord line glued above its lyric line.
 """
 
+import io
 from xml.sax.saxutils import escape
 
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
-from reportlab.platypus import (BaseDocTemplate, Frame, KeepTogether, PageBreak,
-                                PageTemplate, Paragraph, Spacer, XPreformatted)
+from reportlab.platypus import (BaseDocTemplate, Frame, KeepTogether,
+                                NextPageTemplate, PageBreak, PageTemplate,
+                                Paragraph, Spacer, XPreformatted)
 from reportlab.lib.styles import ParagraphStyle
 
 from . import tabparser
@@ -20,6 +22,13 @@ _MARGIN = 15 * mm
 _COL_GAP = 8 * mm
 _MONO = "Courier"
 _CHAR_W = 0.6  # Courier advance width as a fraction of the font size
+
+# Autofit search bounds: per song, pick a font size in [MIN, MAX] and 1..3
+# columns so the song fills its page(s) as closely as possible.
+_AUTOFIT_MIN = 7
+_AUTOFIT_MAX = 12
+_DEFAULT_FONT = 9
+_AUTOFIT_MAX_COLS = 3
 
 
 def _column_chars(page_width, font_size, columns):
@@ -88,17 +97,7 @@ def _tab_flowables(tab, styles, max_chars):
     return flow
 
 
-def export(tabs, path, orientation="portrait", font_size=9, columns=1):
-    """Render `tabs` (a list of tab dicts) into a PDF at `path`.
-
-    Each tab dict needs song_name, artist_name, content and optionally
-    capo / transpose / tuning. Each tab starts on a new page.
-    """
-    page_size = landscape(A4) if orientation == "landscape" else A4
-    page_width, page_height = page_size
-    columns = max(1, int(columns))
-    max_chars = _column_chars(page_width, font_size, columns)
-
+def _styles_for(font_size):
     leading = font_size * 1.05
     chord_st = ParagraphStyle("chord", fontName=_MONO, fontSize=font_size,
                               leading=leading, spaceBefore=0, spaceAfter=0)
@@ -115,25 +114,106 @@ def export(tabs, path, orientation="portrait", font_size=9, columns=1):
     header_st = ParagraphStyle("section", fontName="Helvetica-Bold",
                                fontSize=font_size + 1, leading=(font_size + 3),
                                textColor="#333333")
-    styles = (title_st, sub_st, meta_st, header_st, chord_st, lyric_st)
+    return (title_st, sub_st, meta_st, header_st, chord_st, lyric_st)
 
+
+def _make_frames(page_size, columns):
+    page_width, page_height = page_size
     frame_h = page_height - 2 * _MARGIN
     usable_w = page_width - 2 * _MARGIN - (columns - 1) * _COL_GAP
     col_w = usable_w / columns
     frames = []
     for i in range(columns):
         x = _MARGIN + i * (col_w + _COL_GAP)
-        frames.append(Frame(x, _MARGIN, col_w, frame_h, id=f"col{i}",
+        frames.append(Frame(x, _MARGIN, col_w, frame_h, id=f"f{i}",
                             leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0))
+    return frames
+
+
+def _count_pages(tab, page_size, font_size, columns):
+    """Render one tab in isolation and report how many pages it takes."""
+    page_width, _ = page_size
+    max_chars = _column_chars(page_width, font_size, columns)
+    doc = BaseDocTemplate(io.BytesIO(), pagesize=page_size,
+                          leftMargin=_MARGIN, rightMargin=_MARGIN,
+                          topMargin=_MARGIN, bottomMargin=_MARGIN)
+    doc.addPageTemplates([PageTemplate(id="m", frames=_make_frames(page_size, columns))])
+    doc.build(_tab_flowables(tab, _styles_for(font_size), max_chars))
+    return doc.page
+
+
+def _autofit_for_tab(tab, page_size):
+    """Pick (font_size, columns) so a single tab fills its page(s) nicely.
+
+    Short songs grow toward one wide column at the largest font (<= _AUTOFIT_MAX);
+    long songs are compressed by adding columns and/or shrinking the font (down to
+    _AUTOFIT_MIN) to use the fewest pages possible.
+    """
+    cache = {}
+
+    def pages(font_size, columns):
+        key = (font_size, columns)
+        if key not in cache:
+            cache[key] = _count_pages(tab, page_size, font_size, columns)
+        return cache[key]
+
+    # Fits on one page already: keep a single column and grow the font to fill it.
+    if pages(_DEFAULT_FONT, 1) <= 1:
+        font_size = _DEFAULT_FONT
+        while font_size < _AUTOFIT_MAX and pages(font_size + 1, 1) <= 1:
+            font_size += 1
+        return font_size, 1
+
+    # Overflows: prefer the layout with the fewest pages, then the largest font,
+    # then the fewest columns. For each column count the fewest pages is reached at
+    # the smallest font, so grow the font only while the page count holds.
+    best = None  # ((pages, -font, columns), (font, columns))
+    for columns in range(1, _AUTOFIT_MAX_COLS + 1):
+        fewest = pages(_AUTOFIT_MIN, columns)
+        font_size = _AUTOFIT_MIN
+        while font_size < _AUTOFIT_MAX and pages(font_size + 1, columns) <= fewest:
+            font_size += 1
+        key = (fewest, -font_size, columns)
+        if best is None or key < best[0]:
+            best = (key, (font_size, columns))
+    return best[1]
+
+
+def export(tabs, path, orientation="portrait", font_size=9, columns=1, autofit=False):
+    """Render `tabs` (a list of tab dicts) into a PDF at `path`.
+
+    Each tab dict needs song_name, artist_name, content and optionally
+    capo / transpose / tuning. Each tab starts on a new page. With `autofit`,
+    the font size and column count are chosen per song to fill its page(s),
+    ignoring the `font_size` / `columns` arguments.
+    """
+    page_size = landscape(A4) if orientation == "landscape" else A4
+    page_width, _ = page_size
+    columns = max(1, int(columns))
+
+    settings = [_autofit_for_tab(tab, page_size) if autofit else (font_size, columns)
+                for tab in tabs]
+
+    # One page template per distinct column count, with the first tab's layout
+    # first so it governs page 1; tabs switch templates via NextPageTemplate.
+    distinct = []
+    for _, cols in settings:
+        if cols not in distinct:
+            distinct.append(cols)
+    if not distinct:
+        distinct = [1]
 
     doc = BaseDocTemplate(path, pagesize=page_size,
                           leftMargin=_MARGIN, rightMargin=_MARGIN,
                           topMargin=_MARGIN, bottomMargin=_MARGIN)
-    doc.addPageTemplates([PageTemplate(id="cols", frames=frames)])
+    doc.addPageTemplates([PageTemplate(id=f"col{c}", frames=_make_frames(page_size, c))
+                          for c in distinct])
 
     story = []
-    for i, tab in enumerate(tabs):
+    for i, (tab, (fs, cols)) in enumerate(zip(tabs, settings)):
         if i > 0:
+            story.append(NextPageTemplate(f"col{cols}"))
             story.append(PageBreak())
-        story.extend(_tab_flowables(tab, styles, max_chars))
+        max_chars = _column_chars(page_width, fs, cols)
+        story.extend(_tab_flowables(tab, _styles_for(fs), max_chars))
     doc.build(story)

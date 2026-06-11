@@ -657,15 +657,28 @@ class App:
                      state="readonly", width=12).grid(row=0, column=1, pady=3)
         ttk.Label(frm, text="Font size:").grid(row=1, column=0, sticky=tk.W, pady=3)
         size = tk.IntVar(value=9)
-        ttk.Spinbox(frm, from_=6, to=16, textvariable=size, width=5).grid(row=1, column=1, sticky=tk.W, pady=3)
+        size_box = ttk.Spinbox(frm, from_=6, to=16, textvariable=size, width=5)
+        size_box.grid(row=1, column=1, sticky=tk.W, pady=3)
         ttk.Label(frm, text="Columns per page:").grid(row=2, column=0, sticky=tk.W, pady=3)
         cols = tk.IntVar(value=1)
-        ttk.Spinbox(frm, from_=1, to=4, textvariable=cols, width=5).grid(row=2, column=1, sticky=tk.W, pady=3)
+        cols_box = ttk.Spinbox(frm, from_=1, to=4, textvariable=cols, width=5)
+        cols_box.grid(row=2, column=1, sticky=tk.W, pady=3)
+
+        autofit = tk.BooleanVar(value=False)
+
+        def toggle_autofit():
+            state = "disabled" if autofit.get() else "normal"
+            size_box.config(state=state)
+            cols_box.config(state=state)
+        ttk.Checkbutton(frm, text="Autofit font & columns to page",
+                        variable=autofit, command=toggle_autofit).grid(
+                            row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
 
         result = {}
 
         def ok():
-            result.update(orientation=orient.get(), font_size=size.get(), columns=cols.get())
+            result.update(orientation=orient.get(), font_size=size.get(),
+                          columns=cols.get(), autofit=autofit.get())
             win.destroy()
         bar = ttk.Frame(win, padding=8)
         bar.pack(fill=tk.X)
