@@ -74,10 +74,15 @@ class Store:
             VALUES (:tab_id,:song_name,:artist_name,:type,:version,:votes,:rating,
                     :capo,:tuning,:tonality,:content,:custom)
             ON CONFLICT(tab_id) DO UPDATE SET
-                song_name=excluded.song_name, artist_name=excluded.artist_name,
-                type=excluded.type, version=excluded.version, votes=excluded.votes,
-                rating=excluded.rating, capo=excluded.capo, tuning=excluded.tuning,
-                tonality=excluded.tonality,
+                song_name=CASE WHEN excluded.song_name != '' THEN excluded.song_name ELSE tabs.song_name END,
+                artist_name=CASE WHEN excluded.artist_name != '' THEN excluded.artist_name ELSE tabs.artist_name END,
+                type=CASE WHEN excluded.type != '' THEN excluded.type ELSE tabs.type END,
+                version=CASE WHEN excluded.version != 0 THEN excluded.version ELSE tabs.version END,
+                votes=CASE WHEN excluded.votes != 0 THEN excluded.votes ELSE tabs.votes END,
+                rating=CASE WHEN excluded.rating != 0 THEN excluded.rating ELSE tabs.rating END,
+                capo=CASE WHEN excluded.capo != 0 THEN excluded.capo ELSE tabs.capo END,
+                tuning=CASE WHEN excluded.tuning != '' THEN excluded.tuning ELSE tabs.tuning END,
+                tonality=CASE WHEN excluded.tonality != '' THEN excluded.tonality ELSE tabs.tonality END,
                 content=CASE WHEN excluded.content != '' THEN excluded.content ELSE tabs.content END
         """, {
             "tab_id": tab["tab_id"], "song_name": tab.get("song_name", ""),
@@ -273,9 +278,13 @@ class Store:
         return summary
 
     def list_empty_tab_ids(self):
-        """Non-custom tabs that have no content yet (need downloading)."""
+        """Non-custom tabs still missing content or metadata (need downloading).
+
+        Includes tabs that have content but a blank song name, which can happen to
+        an older database where a stub save wiped the name; re-fetching repairs it.
+        """
         rows = self.db.execute(
-            "SELECT tab_id FROM tabs WHERE content='' AND custom=0").fetchall()
+            "SELECT tab_id FROM tabs WHERE (content='' OR song_name='') AND custom=0").fetchall()
         return [r["tab_id"] for r in rows]
 
     def export_playlist_to_file(self, playlist_id, path):
