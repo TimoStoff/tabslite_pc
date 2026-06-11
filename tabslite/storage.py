@@ -139,6 +139,14 @@ class Store:
             self.db.execute("UPDATE entries SET capo=? WHERE id=?", (capo, entry_id))
         self.db.commit()
 
+    def get_entry(self, entry_id):
+        """A single playlist entry joined with its tab data, or None."""
+        row = self.db.execute("""
+            SELECT e.id AS entry_id, e.transpose, e.capo AS capo_override, e.position, t.*
+            FROM entries e JOIN tabs t ON t.tab_id = e.tab_id
+            WHERE e.id=?""", (entry_id,)).fetchone()
+        return dict(row) if row else None
+
     def list_entries(self, playlist_id):
         """Entries of a playlist joined with their tab data, in order."""
         rows = self.db.execute("""
@@ -185,28 +193,83 @@ class Store:
             })
         return {"name": name, "tabs": items}
 
-    def import_playlist(self, data):
-        """Create a new playlist from an exported dict. Returns the new playlist id."""
-        playlist_id = self.create_playlist(data.get("name", "Imported playlist"))
-        for item in data.get("tabs", []):
-            self.save_tab({
-                "tab_id": item["tab_id"], "song_name": item.get("song_name", ""),
-                "artist_name": item.get("artist_name", ""), "type": item.get("type", ""),
-                "version": item.get("version", 0), "votes": 0,
-                "rating": item.get("rating", 0.0), "capo": item.get("capo", 0),
-                "tuning": item.get("tuning", ""), "tonality": item.get("tonality", ""),
-                "content": item.get("content", ""), "custom": item.get("custom", 0),
-            })
-            self.add_to_playlist(playlist_id, item["tab_id"],
-                                 item.get("transpose", 0), item.get("capo_override"))
-        return playlist_id
+    def _playlist_id_by_title(self, title):
+        row = self.db.execute("SELECT id FROM playlists WHERE name=? ORDER BY id LIMIT 1",
+                              (title,)).fetchone()
+        return row["id"] if row else None
+
+    def _tab_ids_in(self, playlist_id):
+        rows = self.db.execute("SELECT tab_id FROM entries WHERE playlist_id=?",
+                              (playlist_id,)).fetchall()
+        return {r["tab_id"] for r in rows}
+
+    def _normalize_import(self, data):
+        """Turn either import format into a list of {title, favorites, entries} dicts.
+
+        Supports this app's own export ({"name", "tabs":[...]}) and the Android
+        TabsLite backup ({"playlists":[{"title","playlistId","entries":[...]}]}).
+        """
+        if isinstance(data, dict) and "playlists" in data:
+            result = []
+            for pl in data["playlists"]:
+                title = pl.get("title") or "Imported playlist"
+                favorites = pl.get("playlistId") == -1 or \
+                    (title == FAVORITES_NAME and not pl.get("userCreated", True))
+                entries = [{"tab_id": e.get("tabId") or e.get("tab_id"),
+                            "transpose": e.get("transpose", 0)} for e in pl.get("entries", [])]
+                result.append({"title": title, "favorites": favorites, "entries": entries})
+            return result
+        if isinstance(data, dict) and "tabs" in data:
+            title = data.get("name", "Imported playlist")
+            entries = [{"tab_id": t["tab_id"], "transpose": t.get("transpose", 0),
+                        "capo_override": t.get("capo_override"), "tab": t}
+                       for t in data["tabs"]]
+            return [{"title": title, "favorites": title == FAVORITES_NAME, "entries": entries}]
+        raise ValueError("Unrecognized playlist file format")
+
+    def import_data(self, data):
+        """Import playlists, merging into existing playlists by title and skipping
+        tabs already present (so Favorites merges without duplicates). Tabs without
+        embedded content are stored as stubs to be downloaded later. Returns a
+        summary dict."""
+        summary = {"playlists": 0, "added": 0}
+        for pl in self._normalize_import(data):
+            target = FAVORITES_ID if pl["favorites"] else \
+                (self._playlist_id_by_title(pl["title"]) or self.create_playlist(pl["title"]))
+            summary["playlists"] += 1
+            existing = self._tab_ids_in(target)
+            for e in pl["entries"]:
+                tab_id = e.get("tab_id")
+                if not tab_id or tab_id in existing:
+                    continue
+                full = e.get("tab")
+                if full:  # native export: content travels with the tab
+                    self.save_tab({
+                        "tab_id": tab_id, "song_name": full.get("song_name", ""),
+                        "artist_name": full.get("artist_name", ""), "type": full.get("type", ""),
+                        "version": full.get("version", 0), "votes": 0,
+                        "rating": full.get("rating", 0.0), "capo": full.get("capo", 0),
+                        "tuning": full.get("tuning", ""), "tonality": full.get("tonality", ""),
+                        "content": full.get("content", ""), "custom": full.get("custom", 0)})
+                else:  # backup format: stub row, content downloaded on demand
+                    self.save_tab({"tab_id": tab_id})
+                self.add_to_playlist(target, tab_id, e.get("transpose", 0), e.get("capo_override"))
+                existing.add(tab_id)
+                summary["added"] += 1
+        return summary
+
+    def list_empty_tab_ids(self):
+        """Non-custom tabs that have no content yet (need downloading)."""
+        rows = self.db.execute(
+            "SELECT tab_id FROM tabs WHERE content='' AND custom=0").fetchall()
+        return [r["tab_id"] for r in rows]
 
     def export_playlist_to_file(self, playlist_id, path):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(self.export_playlist(playlist_id), fh, indent=2, ensure_ascii=False)
 
-    def import_playlist_from_file(self, path):
+    def import_from_file(self, path):
         with open(path, encoding="utf-8") as fh:
-            return self.import_playlist(json.load(fh))
+            return self.import_data(json.load(fh))
 
     # endregion

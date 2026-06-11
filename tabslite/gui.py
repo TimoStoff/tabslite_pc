@@ -5,8 +5,12 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import api, pdf, tabparser
+from . import api, fonts, pdf, tabparser
 from .storage import FAVORITES_ID, Store
+
+_NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
+                "TkHeadingFont", "TkTooltipFont", "TkCaptionFont",
+                "TkSmallCaptionFont", "TkIconFont")
 
 CHORD_COLOR = "#1565C0"
 
@@ -25,10 +29,22 @@ class App:
         self.transpose = 0
         self.capo = 0
 
+        self._setup_fonts()
         self._build_toolbar()
         self._build_panes()
         self._build_statusbar()
         self.show_favorites()
+        self._download_empty_tabs()  # resume any downloads left from a previous run
+
+    def _setup_fonts(self):
+        """Use a monospace font that renders accented characters everywhere."""
+        self.mono_family = fonts.choose_mono_family()
+        for name in _NAMED_FONTS:
+            try:
+                tkfont.nametofont(name).configure(family=self.mono_family)
+            except tk.TclError:
+                pass
+        ttk.Style().configure("Treeview", font=(self.mono_family, 10))
 
     # region layout
 
@@ -52,7 +68,7 @@ class App:
         left.pack_propagate(False)
         self.list_title = ttk.Label(left, text="", font=("TkDefaultFont", 10, "bold"))
         self.list_title.pack(side=tk.TOP, anchor=tk.W, padx=6, pady=(6, 2))
-        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.tree = ttk.Treeview(left, show="tree", selectmode="extended")
         self.tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.left_buttons = ttk.Frame(left, padding=(6, 4))
@@ -98,9 +114,7 @@ class App:
 
         body = ttk.Frame(parent)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=6)
-        mono = tkfont.nametofont("TkFixedFont").copy()
-        mono.configure(size=11)
-        self.text = tk.Text(body, wrap="none", font=mono, borderwidth=0,
+        self.text = tk.Text(body, wrap="none", font=(self.mono_family, 11), borderwidth=0,
                             background="#fcfcfc", spacing1=0, spacing3=0)
         yscroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=self.text.yview)
         xscroll = ttk.Scrollbar(body, orient=tk.HORIZONTAL, command=self.text.xview)
@@ -108,8 +122,8 @@ class App:
         yscroll.pack(side=tk.RIGHT, fill=tk.Y)
         xscroll.pack(side=tk.BOTTOM, fill=tk.X)
         self.text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.text.tag_configure("chord", foreground=CHORD_COLOR, font=(mono.actual("family"), 11, "bold"))
-        self.text.tag_configure("header", foreground="#333333", font=("TkDefaultFont", 11, "bold"))
+        self.text.tag_configure("chord", foreground=CHORD_COLOR, font=(self.mono_family, 11, "bold"))
+        self.text.tag_configure("header", foreground="#333333", font=(self.mono_family, 11, "bold"))
         self.text.configure(state=tk.DISABLED)
 
     def _build_statusbar(self):
@@ -133,8 +147,12 @@ class App:
     def _set_left_buttons(self, specs):
         for child in self.left_buttons.winfo_children():
             child.destroy()
-        for text, cmd in specs:
-            ttk.Button(self.left_buttons, text=text, command=cmd).pack(side=tk.LEFT, padx=2)
+        cols = 3
+        for i in range(cols):
+            self.left_buttons.columnconfigure(i, weight=1)
+        for i, (text, cmd) in enumerate(specs):
+            ttk.Button(self.left_buttons, text=text, command=cmd).grid(
+                row=i // cols, column=i % cols, padx=1, pady=1, sticky="ew")
 
     def _clear_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -171,24 +189,33 @@ class App:
     def show_favorites(self):
         self.mode = "favorites"
         self.list_title.config(text="Favorites")
-        self._set_left_buttons([("Export PDF", lambda: self.export_playlist_pdf(FAVORITES_ID)),
-                                ("Export JSON", lambda: self.export_playlist_json(FAVORITES_ID))])
+        self._set_left_buttons([
+            ("Remove", self.delete_selected_entries),
+            ("Print", self.print_selected),
+            ("JSON", lambda: self.export_playlist_json(FAVORITES_ID)),
+        ])
         self._populate_entries(FAVORITES_ID)
+
+    @staticmethod
+    def _entry_label(e):
+        if e["song_name"] or e["artist_name"]:
+            return f"{e['song_name']} — {e['artist_name']}"
+        return f"(not downloaded) {e['tab_id']}"
 
     def _populate_entries(self, playlist_id):
         self._clear_tree()
         for e in self.store.list_entries(playlist_id):
-            label = f"{e['song_name']} — {e['artist_name']}"
-            self.tree.insert("", tk.END, iid=f"e-{e['entry_id']}", text=label)
+            self.tree.insert("", tk.END, iid=f"e-{e['entry_id']}", text=self._entry_label(e))
 
     def show_playlists(self):
         self.mode = "playlists"
         self.list_title.config(text="Playlists")
         self._set_left_buttons([
             ("New", self.new_playlist),
-            ("Delete", self.delete_selected_playlist),
+            ("Del List", self.delete_selected_playlist),
             ("Import", self.import_playlist_json),
-            ("PDF", self.export_selected_playlist_pdf),
+            ("Remove", self.delete_selected_entries),
+            ("Print", self.print_selected),
             ("JSON", self.export_selected_playlist_json),
         ])
         self._clear_tree()
@@ -196,7 +223,7 @@ class App:
             node = self.tree.insert("", tk.END, iid=f"pl-{pl['id']}", text=pl["name"], open=False)
             for e in self.store.list_entries(pl["id"]):
                 self.tree.insert(node, tk.END, iid=f"e-{e['entry_id']}",
-                                 text=f"{e['song_name']} — {e['artist_name']}")
+                                 text=self._entry_label(e))
 
     def _selected_playlist_id(self):
         sel = self.tree.focus()
@@ -226,16 +253,60 @@ class App:
             self.store.delete_playlist(pid)
             self.show_playlists()
 
+    def _selected_entry_ids(self):
+        return [int(iid[2:]) for iid in self.tree.selection() if iid.startswith("e-")]
+
+    def delete_selected_entries(self):
+        entry_ids = self._selected_entry_ids()
+        if not entry_ids:
+            self.status.set("Select one or more songs to remove")
+            return
+        where = "Favorites" if self.mode == "favorites" else "their playlist"
+        if not messagebox.askyesno("Remove songs",
+                                   f"Remove {len(entry_ids)} song(s) from {where}?"):
+            return
+        for entry_id in entry_ids:
+            self.store.remove_entry(entry_id)
+        if self.mode == "favorites":
+            self.show_favorites()
+        else:
+            self.show_playlists()
+        self.status.set(f"Removed {len(entry_ids)} song(s)")
+
+    def print_selected(self):
+        tabs = []
+        for entry_id in self._selected_entry_ids():
+            e = self.store.get_entry(entry_id)
+            if e:
+                capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
+                tabs.append(self._effective_tab(e, e["transpose"], capo))
+        if tabs:
+            self._export_tabs_pdf(tabs, "tabs")
+            return
+        # nothing selected: fall back to the whole current playlist / favorites
+        pid = self._selected_playlist_id()
+        if pid is None and self.mode == "favorites":
+            pid = FAVORITES_ID
+        if pid is None:
+            self.status.set("Select songs (or a playlist) to print")
+            return
+        self.export_playlist_pdf(pid)
+
     # endregion
 
     # region selection / display
 
     def on_select(self, _event):
-        sel = self.tree.focus()
-        if sel.startswith("r-"):
-            self._open_search_result(self.results[int(sel[2:])])
-        elif sel.startswith("e-"):
-            self._open_entry(int(sel[2:]))
+        # only open a tab in the viewer when a single row is selected, so that
+        # multi-selecting for Remove/Print doesn't load each tab in turn
+        sel = self.tree.selection()
+        if len(sel) != 1:
+            return
+        iid = sel[0]
+        if iid.startswith("r-"):
+            self._open_search_result(self.results[int(iid[2:])])
+        elif iid.startswith("e-"):
+            self._open_entry(int(iid[2:]))
 
     def _open_search_result(self, result):
         self.status.set(f"Loading {result['song_name']}…")
@@ -255,12 +326,27 @@ class App:
         self._async(lambda: api.fetch_tab_content(result["tab_id"]), done)
 
     def _open_entry(self, entry_id):
-        for pl in self.store.list_playlists():
-            for e in self.store.list_entries(pl["id"]):
-                if e["entry_id"] == entry_id:
-                    capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
-                    self._display_tab(e, entry_id=entry_id, transpose=e["transpose"], capo=capo)
-                    return
+        e = self.store.get_entry(entry_id)
+        if not e:
+            return
+        capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
+        if not e["content"] and not e["custom"]:
+            # imported stub - download the content now
+            self.status.set("Loading…")
+
+            def done(tab, err):
+                if tab:
+                    self.store.save_tab(tab)
+                    fresh = self.store.get_entry(entry_id)
+                    capo2 = fresh["capo_override"] if fresh["capo_override"] is not None else fresh["capo"]
+                    self._display_tab(fresh, entry_id, fresh["transpose"], capo2)
+                    self.status.set("Ready")
+                else:
+                    self._display_tab(e, entry_id, e["transpose"], capo)
+                    self.status.set(f"Tab unavailable: {err or 'not found'}")
+            self._async(lambda: api.fetch_tab_content(e["tab_id"]), done)
+            return
+        self._display_tab(e, entry_id=entry_id, transpose=e["transpose"], capo=capo)
 
     def _display_tab(self, tab, entry_id, transpose, capo):
         self.current_tab = tab
@@ -572,20 +658,31 @@ class App:
         out["capo"] = capo
         return out
 
-    def export_current_pdf(self):
-        if not self.current_tab:
+    def _export_tabs_pdf(self, tabs, default_name):
+        """Shared PDF export: ask options, pick a path, write, report."""
+        if not tabs:
+            self.status.set("Nothing to export")
             return
         opts = self._ask_pdf_options()
         if not opts:
             return
         path = filedialog.asksaveasfilename(defaultextension=".pdf",
-                                            initialfile=f"{self.current_tab.get('song_name', 'tab')}.pdf",
+                                            initialfile=f"{default_name}.pdf",
                                             filetypes=[("PDF", "*.pdf")])
         if not path:
             return
+        pdf.export(tabs, path, **opts)
+        missing = sum(1 for t in tabs if not t.get("content"))
+        msg = f"Exported {len(tabs)} tab(s) to {path}"
+        if missing:
+            msg += f" — {missing} not downloaded yet; open them first for full content"
+        self.status.set(msg)
+
+    def export_current_pdf(self):
+        if not self.current_tab:
+            return
         tab = self._effective_tab(self.current_tab, self.transpose, self.capo)
-        pdf.export([tab], path, **opts)
-        self.status.set(f"Saved {path}")
+        self._export_tabs_pdf([tab], self.current_tab.get("song_name", "tab"))
 
     def _playlist_tabs(self, playlist_id):
         tabs = []
@@ -595,26 +692,7 @@ class App:
         return tabs
 
     def export_playlist_pdf(self, playlist_id):
-        tabs = self._playlist_tabs(playlist_id)
-        if not tabs:
-            self.status.set("Playlist is empty")
-            return
-        opts = self._ask_pdf_options()
-        if not opts:
-            return
-        path = filedialog.asksaveasfilename(defaultextension=".pdf",
-                                            filetypes=[("PDF", "*.pdf")])
-        if not path:
-            return
-        pdf.export(tabs, path, **opts)
-        self.status.set(f"Exported {len(tabs)} tab(s) to {path}")
-
-    def export_selected_playlist_pdf(self):
-        pid = self._selected_playlist_id()
-        if pid is None:
-            self.status.set("Select a playlist first")
-            return
-        self.export_playlist_pdf(pid)
+        self._export_tabs_pdf(self._playlist_tabs(playlist_id), "playlist")
 
     def export_playlist_json(self, playlist_id):
         path = filedialog.asksaveasfilename(defaultextension=".json",
@@ -636,12 +714,47 @@ class App:
         if not path:
             return
         try:
-            self.store.import_playlist_from_file(path)
+            summary = self.store.import_from_file(path)
         except Exception as ex:  # noqa: BLE001
             messagebox.showerror("Import failed", str(ex), parent=self.root)
             return
         self.show_playlists()
-        self.status.set(f"Imported playlist from {path}")
+        self.status.set(f"Imported {summary['added']} tab(s) into "
+                        f"{summary['playlists']} playlist(s)")
+        self._download_empty_tabs()
+
+    def _download_empty_tabs(self):
+        """Fetch content for imported tab stubs in the background."""
+        if getattr(self, "_downloading", False):
+            return
+        ids = self.store.list_empty_tab_ids()
+        if not ids:
+            return
+        self._downloading = True
+        total = len(ids)
+
+        def work():
+            fetched = []
+            for i, tab_id in enumerate(ids):
+                try:
+                    tab = api.fetch_tab_content(tab_id)
+                    if tab:
+                        fetched.append(tab)
+                except Exception:  # noqa: BLE001 - skip unavailable tabs
+                    pass
+                self.root.after(0, lambda i=i: self.status.set(f"Downloading tabs… {i + 1}/{total}"))
+            return fetched
+
+        def done(fetched, err):
+            self._downloading = False
+            for tab in fetched or []:
+                self.store.save_tab(tab)
+            self.status.set(f"Downloaded {len(fetched or [])} of {total} tab(s)")
+            if self.mode == "favorites":
+                self.show_favorites()
+            elif self.mode == "playlists":
+                self.show_playlists()
+        self._async(work, done)
 
     # endregion
 
