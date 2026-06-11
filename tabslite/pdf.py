@@ -174,9 +174,12 @@ def _autofit_for_tab(tab, page_size, min_font=_AUTOFIT_MIN, max_font=_AUTOFIT_MA
                      max_cols=_AUTOFIT_MAX_COLS):
     """Pick (font_size, columns) so a single tab fills its page(s) nicely.
 
-    Short songs grow toward one wide column at the largest font (<= max_font);
-    long songs are compressed by adding columns (up to max_cols) and/or shrinking
-    the font (down to min_font) to use the fewest pages possible.
+    Across 1..max_cols columns and fonts in [min_font, max_font], prefer the
+    layout with the fewest pages, then the largest font, then the fewest columns.
+    So a short song grows the font to max_font, switching to extra columns when
+    that lets the font get larger (a 2-column page often fits a bigger font than
+    one tall column); a long song is compressed with more columns / a smaller
+    font to use the fewest pages.
     """
     cache = {}
 
@@ -186,16 +189,8 @@ def _autofit_for_tab(tab, page_size, min_font=_AUTOFIT_MIN, max_font=_AUTOFIT_MA
             cache[key] = _count_pages(tab, page_size, font_size, columns)
         return cache[key]
 
-    # Fits on one page in a single column: grow the font to fill the page.
-    if pages(min_font, 1) <= 1:
-        font_size = min_font
-        while font_size < max_font and pages(font_size + 1, 1) <= 1:
-            font_size += 1
-        return font_size, 1
-
-    # Overflows: prefer the layout with the fewest pages, then the largest font,
-    # then the fewest columns. For each column count the fewest pages is reached at
-    # the smallest font, so grow the font only while the page count holds.
+    # For each column count the fewest pages is reached at the smallest font, so
+    # grow the font only while the page count holds.
     best = None  # ((pages, -font, columns), (font, columns))
     for columns in range(1, max_cols + 1):
         fewest = pages(min_font, columns)
