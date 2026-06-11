@@ -1,0 +1,212 @@
+"""Local persistence: cached/custom tabs, playlists, favorites, JSON import/export.
+
+A SQLite database in ~/.local/share/tabslitepc/tabslite.db. Favorites are just a
+built-in playlist (id = FAVORITES_ID). Per-entry transpose and capo overrides are
+stored on the playlist entry so the same tab can sit in two playlists differently.
+"""
+
+import json
+import os
+import sqlite3
+import time
+
+FAVORITES_ID = 1
+FAVORITES_NAME = "Favorites"
+
+_DEFAULT_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "tabslitepc")
+
+
+class Store:
+    def __init__(self, path=None):
+        if path is None:
+            os.makedirs(_DEFAULT_DIR, exist_ok=True)
+            path = os.path.join(_DEFAULT_DIR, "tabslite.db")
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self._create_schema()
+
+    def _create_schema(self):
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS tabs (
+            tab_id TEXT PRIMARY KEY, song_name TEXT, artist_name TEXT,
+            type TEXT, version INTEGER, votes INTEGER, rating REAL,
+            capo INTEGER DEFAULT 0, tuning TEXT, tonality TEXT,
+            content TEXT, custom INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_at INTEGER);
+        CREATE TABLE IF NOT EXISTS entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+            tab_id TEXT REFERENCES tabs(tab_id), transpose INTEGER DEFAULT 0,
+            capo INTEGER, position INTEGER);
+        """)
+        cur = self.db.execute("SELECT 1 FROM playlists WHERE id=?", (FAVORITES_ID,))
+        if cur.fetchone() is None:
+            self.db.execute("INSERT INTO playlists(id, name, created_at) VALUES (?,?,?)",
+                            (FAVORITES_ID, FAVORITES_NAME, int(time.time())))
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    # region tabs
+
+    def save_tab(self, tab):
+        """Upsert a tab dict (keys match api.fetch_tab_content output)."""
+        self.db.execute("""
+            INSERT INTO tabs(tab_id, song_name, artist_name, type, version, votes,
+                             rating, capo, tuning, tonality, content, custom)
+            VALUES (:tab_id,:song_name,:artist_name,:type,:version,:votes,:rating,
+                    :capo,:tuning,:tonality,:content,:custom)
+            ON CONFLICT(tab_id) DO UPDATE SET
+                song_name=excluded.song_name, artist_name=excluded.artist_name,
+                type=excluded.type, version=excluded.version, votes=excluded.votes,
+                rating=excluded.rating, capo=excluded.capo, tuning=excluded.tuning,
+                tonality=excluded.tonality,
+                content=CASE WHEN excluded.content != '' THEN excluded.content ELSE tabs.content END
+        """, {
+            "tab_id": tab["tab_id"], "song_name": tab.get("song_name", ""),
+            "artist_name": tab.get("artist_name", ""), "type": tab.get("type", ""),
+            "version": tab.get("version", 0), "votes": tab.get("votes", 0),
+            "rating": tab.get("rating", 0.0), "capo": tab.get("capo", 0),
+            "tuning": tab.get("tuning", ""), "tonality": tab.get("tonality", ""),
+            "content": tab.get("content", ""), "custom": tab.get("custom", 0),
+        })
+        self.db.commit()
+
+    def get_tab(self, tab_id):
+        row = self.db.execute("SELECT * FROM tabs WHERE tab_id=?", (tab_id,)).fetchone()
+        return dict(row) if row else None
+
+    def create_custom_tab(self, song_name, artist_name, content, capo=0):
+        tab_id = f"custom-{int(time.time() * 1000)}"
+        self.save_tab({"tab_id": tab_id, "song_name": song_name,
+                       "artist_name": artist_name, "type": "Chords", "version": 0,
+                       "votes": 0, "rating": 0.0, "capo": capo, "tuning": "E A D G B E",
+                       "tonality": "", "content": content, "custom": 1})
+        return tab_id
+
+    def update_custom_tab(self, tab_id, song_name, artist_name, content, capo=0):
+        self.db.execute("""UPDATE tabs SET song_name=?, artist_name=?, content=?, capo=?
+                           WHERE tab_id=?""",
+                        (song_name, artist_name, content, capo, tab_id))
+        self.db.commit()
+
+    # endregion
+
+    # region playlists & entries
+
+    def list_playlists(self):
+        rows = self.db.execute("SELECT id, name FROM playlists ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+    def create_playlist(self, name):
+        cur = self.db.execute("INSERT INTO playlists(name, created_at) VALUES (?,?)",
+                              (name, int(time.time())))
+        self.db.commit()
+        return cur.lastrowid
+
+    def rename_playlist(self, playlist_id, name):
+        self.db.execute("UPDATE playlists SET name=? WHERE id=?", (name, playlist_id))
+        self.db.commit()
+
+    def delete_playlist(self, playlist_id):
+        if playlist_id == FAVORITES_ID:
+            raise ValueError("Cannot delete the Favorites playlist")
+        self.db.execute("DELETE FROM playlists WHERE id=?", (playlist_id,))
+        self.db.commit()
+
+    def _next_position(self, playlist_id):
+        row = self.db.execute("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM entries WHERE playlist_id=?",
+                              (playlist_id,)).fetchone()
+        return row["p"]
+
+    def add_to_playlist(self, playlist_id, tab_id, transpose=0, capo=None):
+        self.db.execute("""INSERT INTO entries(playlist_id, tab_id, transpose, capo, position)
+                           VALUES (?,?,?,?,?)""",
+                        (playlist_id, tab_id, transpose, capo, self._next_position(playlist_id)))
+        self.db.commit()
+
+    def remove_entry(self, entry_id):
+        self.db.execute("DELETE FROM entries WHERE id=?", (entry_id,))
+        self.db.commit()
+
+    def update_entry(self, entry_id, transpose=None, capo=...):
+        if transpose is not None:
+            self.db.execute("UPDATE entries SET transpose=? WHERE id=?", (transpose, entry_id))
+        if capo is not ...:
+            self.db.execute("UPDATE entries SET capo=? WHERE id=?", (capo, entry_id))
+        self.db.commit()
+
+    def list_entries(self, playlist_id):
+        """Entries of a playlist joined with their tab data, in order."""
+        rows = self.db.execute("""
+            SELECT e.id AS entry_id, e.transpose, e.capo AS capo_override, e.position,
+                   t.*
+            FROM entries e JOIN tabs t ON t.tab_id = e.tab_id
+            WHERE e.playlist_id=? ORDER BY e.position, e.id""", (playlist_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    # endregion
+
+    # region favorites convenience
+
+    def is_favorite(self, tab_id):
+        row = self.db.execute("SELECT 1 FROM entries WHERE playlist_id=? AND tab_id=?",
+                              (FAVORITES_ID, tab_id)).fetchone()
+        return row is not None
+
+    def set_favorite(self, tab_id, favorite, transpose=0, capo=None):
+        if favorite and not self.is_favorite(tab_id):
+            self.add_to_playlist(FAVORITES_ID, tab_id, transpose, capo)
+        elif not favorite:
+            self.db.execute("DELETE FROM entries WHERE playlist_id=? AND tab_id=?",
+                            (FAVORITES_ID, tab_id))
+            self.db.commit()
+
+    # endregion
+
+    # region JSON import / export
+
+    def export_playlist(self, playlist_id):
+        """Return a self-contained dict for a playlist (tab content included)."""
+        name = self.db.execute("SELECT name FROM playlists WHERE id=?",
+                               (playlist_id,)).fetchone()["name"]
+        items = []
+        for e in self.list_entries(playlist_id):
+            items.append({
+                "tab_id": e["tab_id"], "song_name": e["song_name"],
+                "artist_name": e["artist_name"], "type": e["type"],
+                "version": e["version"], "capo": e["capo"], "tuning": e["tuning"],
+                "tonality": e["tonality"], "content": e["content"],
+                "custom": e["custom"], "transpose": e["transpose"],
+                "capo_override": e["capo_override"],
+            })
+        return {"name": name, "tabs": items}
+
+    def import_playlist(self, data):
+        """Create a new playlist from an exported dict. Returns the new playlist id."""
+        playlist_id = self.create_playlist(data.get("name", "Imported playlist"))
+        for item in data.get("tabs", []):
+            self.save_tab({
+                "tab_id": item["tab_id"], "song_name": item.get("song_name", ""),
+                "artist_name": item.get("artist_name", ""), "type": item.get("type", ""),
+                "version": item.get("version", 0), "votes": 0,
+                "rating": item.get("rating", 0.0), "capo": item.get("capo", 0),
+                "tuning": item.get("tuning", ""), "tonality": item.get("tonality", ""),
+                "content": item.get("content", ""), "custom": item.get("custom", 0),
+            })
+            self.add_to_playlist(playlist_id, item["tab_id"],
+                                 item.get("transpose", 0), item.get("capo_override"))
+        return playlist_id
+
+    def export_playlist_to_file(self, playlist_id, path):
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(self.export_playlist(playlist_id), fh, indent=2, ensure_ascii=False)
+
+    def import_playlist_from_file(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return self.import_playlist(json.load(fh))
+
+    # endregion

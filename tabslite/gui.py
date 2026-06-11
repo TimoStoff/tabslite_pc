@@ -1,0 +1,656 @@
+"""Tkinter user interface for TabsLite PC."""
+
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from . import api, pdf, tabparser
+from .storage import FAVORITES_ID, Store
+
+CHORD_COLOR = "#1565C0"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.store = Store()
+        root.title("TabsLite PC")
+        root.geometry("1100x720")
+
+        self.mode = None              # 'search' | 'favorites' | 'playlists'
+        self.results = []             # current search results (search mode)
+        self.current_tab = None       # displayed tab dict (with content)
+        self.current_entry_id = None  # playlist entry backing the view, or None
+        self.transpose = 0
+        self.capo = 0
+
+        self._build_toolbar()
+        self._build_panes()
+        self._build_statusbar()
+        self.show_favorites()
+
+    # region layout
+
+    def _build_toolbar(self):
+        bar = ttk.Frame(self.root, padding=(6, 6))
+        bar.pack(side=tk.TOP, fill=tk.X)
+        self.search_var = tk.StringVar()
+        entry = ttk.Entry(bar, textvariable=self.search_var, width=40)
+        entry.pack(side=tk.LEFT)
+        entry.bind("<Return>", lambda e: self.do_search())
+        ttk.Button(bar, text="Search", command=self.do_search).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Button(bar, text="Favorites", command=self.show_favorites).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bar, text="Playlists", command=self.show_playlists).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bar, text="New Tab", command=self.new_tab).pack(side=tk.LEFT, padx=2)
+
+    def _build_panes(self):
+        panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        panes.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(panes, width=340)
+        left.pack_propagate(False)
+        self.list_title = ttk.Label(left, text="", font=("TkDefaultFont", 10, "bold"))
+        self.list_title.pack(side=tk.TOP, anchor=tk.W, padx=6, pady=(6, 2))
+        self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        self.tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.left_buttons = ttk.Frame(left, padding=(6, 4))
+        self.left_buttons.pack(side=tk.BOTTOM, fill=tk.X)
+        panes.add(left, weight=0)
+
+        right = ttk.Frame(panes)
+        self._build_viewer(right)
+        panes.add(right, weight=1)
+
+    def _build_viewer(self, parent):
+        head = ttk.Frame(parent, padding=(8, 6))
+        head.pack(side=tk.TOP, fill=tk.X)
+        self.song_label = ttk.Label(head, text="", font=("TkDefaultFont", 14, "bold"))
+        self.song_label.pack(side=tk.TOP, anchor=tk.W)
+        self.artist_label = ttk.Label(head, text="", foreground="#555555")
+        self.artist_label.pack(side=tk.TOP, anchor=tk.W)
+
+        controls = ttk.Frame(parent, padding=(8, 0))
+        controls.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(controls, text="Capo:").pack(side=tk.LEFT)
+        ttk.Button(controls, text="-", width=2, command=lambda: self.change_capo(-1)).pack(side=tk.LEFT)
+        self.capo_label = ttk.Label(controls, text="0", width=3, anchor=tk.CENTER)
+        self.capo_label.pack(side=tk.LEFT)
+        ttk.Button(controls, text="+", width=2, command=lambda: self.change_capo(1)).pack(side=tk.LEFT)
+
+        ttk.Label(controls, text="   Transpose:").pack(side=tk.LEFT)
+        ttk.Button(controls, text="-", width=2, command=lambda: self.change_transpose(-1)).pack(side=tk.LEFT)
+        self.transpose_label = ttk.Label(controls, text="0", width=3, anchor=tk.CENTER)
+        self.transpose_label.pack(side=tk.LEFT)
+        ttk.Button(controls, text="+", width=2, command=lambda: self.change_transpose(1)).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Reset", command=self.reset_transpose).pack(side=tk.LEFT, padx=(2, 12))
+
+        self.fav_button = ttk.Button(controls, text="♥ Favorite", command=self.toggle_favorite)
+        self.fav_button.pack(side=tk.LEFT, padx=2)
+        ttk.Button(controls, text="+ Playlist", command=self.add_to_playlist_dialog).pack(side=tk.LEFT, padx=2)
+        ttk.Button(controls, text="Export PDF", command=self.export_current_pdf).pack(side=tk.LEFT, padx=2)
+        self.edit_button = ttk.Button(controls, text="Edit", command=self.edit_current)
+        self.edit_button.pack(side=tk.LEFT, padx=2)
+        self.push_button = ttk.Button(controls, text="Push to Web", command=self.push_current)
+        self.push_button.pack(side=tk.LEFT, padx=2)
+
+        body = ttk.Frame(parent)
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=6)
+        mono = tkfont.nametofont("TkFixedFont").copy()
+        mono.configure(size=11)
+        self.text = tk.Text(body, wrap="none", font=mono, borderwidth=0,
+                            background="#fcfcfc", spacing1=0, spacing3=0)
+        yscroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=self.text.yview)
+        xscroll = ttk.Scrollbar(body, orient=tk.HORIZONTAL, command=self.text.xview)
+        self.text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        yscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        xscroll.pack(side=tk.BOTTOM, fill=tk.X)
+        self.text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.text.tag_configure("chord", foreground=CHORD_COLOR, font=(mono.actual("family"), 11, "bold"))
+        self.text.tag_configure("header", foreground="#333333", font=("TkDefaultFont", 11, "bold"))
+        self.text.configure(state=tk.DISABLED)
+
+    def _build_statusbar(self):
+        self.status = tk.StringVar(value="Ready")
+        ttk.Label(self.root, textvariable=self.status, relief=tk.SUNKEN,
+                  anchor=tk.W, padding=(6, 2)).pack(side=tk.BOTTOM, fill=tk.X)
+
+    # endregion
+
+    # region helpers
+
+    def _async(self, work, done):
+        def runner():
+            try:
+                result, err = work(), None
+            except Exception as ex:  # noqa: BLE001 - surfaced to the user
+                result, err = None, ex
+            self.root.after(0, lambda: done(result, err))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _set_left_buttons(self, specs):
+        for child in self.left_buttons.winfo_children():
+            child.destroy()
+        for text, cmd in specs:
+            ttk.Button(self.left_buttons, text=text, command=cmd).pack(side=tk.LEFT, padx=2)
+
+    def _clear_tree(self):
+        self.tree.delete(*self.tree.get_children())
+
+    # endregion
+
+    # region search
+
+    def do_search(self):
+        query = self.search_var.get().strip()
+        if not query:
+            return
+        self.mode = "search"
+        self.list_title.config(text=f'Search: "{query}"')
+        self._set_left_buttons([])
+        self._clear_tree()
+        self.status.set("Searching…")
+
+        def done(results, err):
+            if err:
+                self.status.set(f"Search failed: {err}")
+                return
+            self.results = results
+            for i, r in enumerate(results):
+                label = f"{r['song_name']} — {r['artist_name']}  (v{r['version']}, ♥{r['votes']})"
+                self.tree.insert("", tk.END, iid=f"r-{i}", text=label)
+            self.status.set(f"{len(results)} result(s)")
+        self._async(lambda: api.search(query), done)
+
+    # endregion
+
+    # region favorites / playlists lists
+
+    def show_favorites(self):
+        self.mode = "favorites"
+        self.list_title.config(text="Favorites")
+        self._set_left_buttons([("Export PDF", lambda: self.export_playlist_pdf(FAVORITES_ID)),
+                                ("Export JSON", lambda: self.export_playlist_json(FAVORITES_ID))])
+        self._populate_entries(FAVORITES_ID)
+
+    def _populate_entries(self, playlist_id):
+        self._clear_tree()
+        for e in self.store.list_entries(playlist_id):
+            label = f"{e['song_name']} — {e['artist_name']}"
+            self.tree.insert("", tk.END, iid=f"e-{e['entry_id']}", text=label)
+
+    def show_playlists(self):
+        self.mode = "playlists"
+        self.list_title.config(text="Playlists")
+        self._set_left_buttons([
+            ("New", self.new_playlist),
+            ("Delete", self.delete_selected_playlist),
+            ("Import", self.import_playlist_json),
+            ("PDF", self.export_selected_playlist_pdf),
+            ("JSON", self.export_selected_playlist_json),
+        ])
+        self._clear_tree()
+        for pl in self.store.list_playlists():
+            node = self.tree.insert("", tk.END, iid=f"pl-{pl['id']}", text=pl["name"], open=False)
+            for e in self.store.list_entries(pl["id"]):
+                self.tree.insert(node, tk.END, iid=f"e-{e['entry_id']}",
+                                 text=f"{e['song_name']} — {e['artist_name']}")
+
+    def _selected_playlist_id(self):
+        sel = self.tree.focus()
+        if sel.startswith("pl-"):
+            return int(sel[3:])
+        if sel.startswith("e-"):
+            parent = self.tree.parent(sel)
+            if parent.startswith("pl-"):
+                return int(parent[3:])
+        return None
+
+    def new_playlist(self):
+        name = simpledialog.askstring("New playlist", "Playlist name:", parent=self.root)
+        if name:
+            self.store.create_playlist(name.strip())
+            self.show_playlists()
+
+    def delete_selected_playlist(self):
+        pid = self._selected_playlist_id()
+        if pid is None:
+            self.status.set("Select a playlist to delete")
+            return
+        if pid == FAVORITES_ID:
+            self.status.set("The Favorites playlist cannot be deleted")
+            return
+        if messagebox.askyesno("Delete playlist", "Delete this playlist?"):
+            self.store.delete_playlist(pid)
+            self.show_playlists()
+
+    # endregion
+
+    # region selection / display
+
+    def on_select(self, _event):
+        sel = self.tree.focus()
+        if sel.startswith("r-"):
+            self._open_search_result(self.results[int(sel[2:])])
+        elif sel.startswith("e-"):
+            self._open_entry(int(sel[2:]))
+
+    def _open_search_result(self, result):
+        self.status.set(f"Loading {result['song_name']}…")
+        cached = self.store.get_tab(result["tab_id"])
+        if cached and cached["content"]:
+            self._display_tab(cached, entry_id=None, transpose=0, capo=cached["capo"])
+            self.status.set("Ready")
+            return
+
+        def done(tab, err):
+            if err or tab is None:
+                self.status.set(f"Couldn't load tab: {err or 'not found'}")
+                return
+            self.store.save_tab(tab)
+            self._display_tab(tab, entry_id=None, transpose=0, capo=tab["capo"])
+            self.status.set("Ready")
+        self._async(lambda: api.fetch_tab_content(result["tab_id"]), done)
+
+    def _open_entry(self, entry_id):
+        for pl in self.store.list_playlists():
+            for e in self.store.list_entries(pl["id"]):
+                if e["entry_id"] == entry_id:
+                    capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
+                    self._display_tab(e, entry_id=entry_id, transpose=e["transpose"], capo=capo)
+                    return
+
+    def _display_tab(self, tab, entry_id, transpose, capo):
+        self.current_tab = tab
+        self.current_entry_id = entry_id
+        self.transpose = transpose
+        self.capo = capo
+        self.song_label.config(text=tab.get("song_name", ""))
+        self.artist_label.config(text=tab.get("artist_name", ""))
+        is_custom = tab.get("custom", 0)
+        state = ["!disabled"] if is_custom else ["disabled"]
+        self.edit_button.state(state)
+        self.push_button.state(state)
+        self._refresh_view()
+
+    def _refresh_view(self):
+        self.capo_label.config(text=str(self.capo))
+        self.transpose_label.config(text=f"{self.transpose:+d}" if self.transpose else "0")
+        self.fav_button.config(
+            text="♥ Favorited" if (self.current_tab and self.store.is_favorite(self.current_tab["tab_id"]))
+            else "♡ Favorite")
+        self._render_text()
+
+    def _render_text(self):
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        if not self.current_tab:
+            self.text.configure(state=tk.DISABLED)
+            return
+        for line in tabparser.render(self.current_tab.get("content", ""), self.transpose):
+            if line["kind"] == "blank":
+                self.text.insert(tk.END, "\n")
+            elif line["kind"] == "header":
+                self.text.insert(tk.END, line["text"] + "\n", "header")
+            else:
+                if line["chord"]:
+                    self.text.insert(tk.END, line["chord"] + "\n", "chord")
+                self.text.insert(tk.END, line["lyric"] + "\n")
+        self.text.configure(state=tk.DISABLED)
+
+    # endregion
+
+    # region capo / transpose / favorite
+
+    def _persist_entry(self):
+        if self.current_entry_id is not None:
+            capo_override = self.capo
+            self.store.update_entry(self.current_entry_id, transpose=self.transpose, capo=capo_override)
+
+    def change_capo(self, delta):
+        if not self.current_tab:
+            return
+        self.capo = max(0, min(12, self.capo + delta))
+        self._persist_entry()
+        self._refresh_view()
+
+    def change_transpose(self, delta):
+        if not self.current_tab:
+            return
+        self.transpose = (self.transpose + delta) % 12
+        if self.transpose > 6:
+            self.transpose -= 12
+        self._persist_entry()
+        self._refresh_view()
+
+    def reset_transpose(self):
+        if not self.current_tab:
+            return
+        self.transpose = 0
+        self._persist_entry()
+        self._refresh_view()
+
+    def toggle_favorite(self):
+        if not self.current_tab:
+            return
+        tab_id = self.current_tab["tab_id"]
+        if self.store.is_favorite(tab_id):
+            self.store.set_favorite(tab_id, False)
+        else:
+            self.store.set_favorite(tab_id, True, transpose=self.transpose, capo=self.capo)
+        self._refresh_view()
+        if self.mode == "favorites":
+            self.show_favorites()
+
+    # endregion
+
+    # region playlist membership
+
+    def add_to_playlist_dialog(self):
+        if not self.current_tab:
+            return
+        playlists = [p for p in self.store.list_playlists() if p["id"] != FAVORITES_ID]
+        win = tk.Toplevel(self.root)
+        win.title("Add to playlist")
+        win.transient(self.root)
+        ttk.Label(win, text="Choose a playlist:").pack(anchor=tk.W, padx=10, pady=(10, 4))
+        listbox = tk.Listbox(win, height=8, width=40)
+        for p in playlists:
+            listbox.insert(tk.END, p["name"])
+        listbox.pack(padx=10, fill=tk.BOTH, expand=True)
+
+        def add_new():
+            name = simpledialog.askstring("New playlist", "Playlist name:", parent=win)
+            if name:
+                playlists.append({"id": self.store.create_playlist(name.strip()), "name": name})
+                listbox.insert(tk.END, name)
+
+        def confirm():
+            sel = listbox.curselection()
+            if sel:
+                pid = playlists[sel[0]]["id"]
+                self.store.add_to_playlist(pid, self.current_tab["tab_id"],
+                                           transpose=self.transpose, capo=self.capo)
+                self.status.set(f"Added to {playlists[sel[0]]['name']}")
+                win.destroy()
+        btns = ttk.Frame(win, padding=8)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="New playlist", command=add_new).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Add", command=confirm).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+
+    # endregion
+
+    # region create / edit tabs
+
+    def new_tab(self):
+        self._tab_editor()
+
+    def edit_current(self):
+        if self.current_tab and self.current_tab.get("custom"):
+            self._tab_editor(self.current_tab)
+
+    def _tab_editor(self, tab=None):
+        win = tk.Toplevel(self.root)
+        win.title("Edit tab" if tab else "New tab")
+        win.transient(self.root)
+        win.geometry("640x560")
+        form = ttk.Frame(win, padding=10)
+        form.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(form, text="Song name:").grid(row=0, column=0, sticky=tk.W)
+        song_var = tk.StringVar(value=tab.get("song_name", "") if tab else "")
+        ttk.Entry(form, textvariable=song_var, width=50).grid(row=0, column=1, sticky=tk.EW, pady=2)
+        ttk.Label(form, text="Artist:").grid(row=1, column=0, sticky=tk.W)
+        artist_var = tk.StringVar(value=tab.get("artist_name", "") if tab else "")
+        ttk.Entry(form, textvariable=artist_var, width=50).grid(row=1, column=1, sticky=tk.EW, pady=2)
+        ttk.Label(form, text="Capo:").grid(row=2, column=0, sticky=tk.W)
+        capo_var = tk.IntVar(value=tab.get("capo", 0) if tab else 0)
+        ttk.Spinbox(form, from_=0, to=12, textvariable=capo_var, width=5).grid(row=2, column=1, sticky=tk.W, pady=2)
+
+        ttk.Label(form, text="Content (write chords in [brackets], section labels on their own line "
+                             "like [Verse]):").grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(8, 2))
+        editor = tk.Text(form, wrap="none", font=tkfont.nametofont("TkFixedFont"), height=18)
+        editor.grid(row=4, column=0, columnspan=2, sticky=tk.NSEW)
+        if tab:
+            editor.insert("1.0", tabparser.to_editable(tab.get("content", "")))
+        form.rowconfigure(4, weight=1)
+        form.columnconfigure(1, weight=1)
+
+        def save():
+            song = song_var.get().strip()
+            if not song:
+                messagebox.showwarning("Missing info", "Song name is required", parent=win)
+                return
+            content = tabparser.to_internal(editor.get("1.0", tk.END).rstrip("\n"))
+            if tab:
+                self.store.update_custom_tab(tab["tab_id"], song, artist_var.get().strip(),
+                                             content, capo_var.get())
+                refreshed = self.store.get_tab(tab["tab_id"])
+                self._display_tab(refreshed, self.current_entry_id, self.transpose, self.capo)
+            else:
+                tab_id = self.store.create_custom_tab(song, artist_var.get().strip(),
+                                                      content, capo_var.get())
+                self.store.set_favorite(tab_id, True)
+                self.show_favorites()
+                self.status.set(f"Created '{song}' (added to Favorites)")
+            win.destroy()
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="Save", command=save).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+
+    # endregion
+
+    # region publish to web
+
+    GENRES = [("Rock", "rock"), ("Pop", "pop"), ("Folk", "folk"), ("Country", "country"),
+              ("Blues", "blues"), ("Jazz", "jazz"), ("Metal", "metal"),
+              ("Classical", "classical"), ("Electronic", "electronic"), ("Hip Hop", "hip hop"),
+              ("R&B Funk & Soul", "r&b funk & soul"), ("Reggae & Ska", "reggae & ska"),
+              ("Religious", "religious music"), ("Soundtrack", "soundtrack"),
+              ("New Age", "new age"), ("Disco", "disco"), ("Darkwave", "darkwave"),
+              ("Comedy", "comedy"), ("Experimental", "experimental"), ("World", "world music")]
+    TUNINGS = [("Standard", "E A D G B E"), ("Drop D", "D A D G B E"),
+               ("Celtic", "D A D G A D"), ("Open G", "D G D G B D"),
+               ("Open D", "D A D F# A D"), ("Half Step Down", "D# G# C# F# A# D#"),
+               ("Double Drop D", "D A D G B D"), ("Open C", "C G C G C E")]
+    DIFFICULTIES = ["novice", "intermediate", "advanced"]
+
+    def push_current(self):
+        tab = self.current_tab
+        if not tab or not tab.get("custom"):
+            return
+        if not (tab.get("song_name") and tab.get("artist_name")):
+            messagebox.showwarning("Missing info",
+                                   "A song name and artist name are required to publish.",
+                                   parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Push to Web")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frm, text=f"Publish “{tab['song_name']}” by {tab['artist_name']}",
+                  font=("TkDefaultFont", 11, "bold")).grid(row=0, column=0, columnspan=2,
+                                                           sticky=tk.W, pady=(0, 8))
+
+        ttk.Label(frm, text="Genre:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        genre = tk.StringVar(value=self.GENRES[0][0])
+        ttk.Combobox(frm, textvariable=genre, values=[g[0] for g in self.GENRES],
+                     state="readonly", width=22).grid(row=1, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Difficulty:").grid(row=2, column=0, sticky=tk.W, pady=3)
+        difficulty = tk.StringVar(value="novice")
+        ttk.Combobox(frm, textvariable=difficulty, values=self.DIFFICULTIES,
+                     state="readonly", width=22).grid(row=2, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Tuning:").grid(row=3, column=0, sticky=tk.W, pady=3)
+        tuning = tk.StringVar(value=self.TUNINGS[0][0])
+        ttk.Combobox(frm, textvariable=tuning, values=[t[0] for t in self.TUNINGS],
+                     state="readonly", width=22).grid(row=3, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Version note:").grid(row=4, column=0, sticky=tk.W, pady=3)
+        note = tk.StringVar()
+        ttk.Entry(frm, textvariable=note, width=24).grid(row=4, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="This submits the tab to the public TabsLite server for "
+                            "moderation. It cannot be undone from here.",
+                  wraplength=320, foreground="#777777").grid(row=5, column=0, columnspan=2,
+                                                            sticky=tk.W, pady=(8, 0))
+
+        def confirm():
+            genre_value = dict(self.GENRES)[genre.get()]
+            tuning_value = dict(self.TUNINGS)[tuning.get()]
+            win.destroy()
+            if not messagebox.askyesno("Publish tab",
+                                       "Submit this tab to the public server now?",
+                                       parent=self.root):
+                return
+            self.status.set("Publishing…")
+
+            def work():
+                return api.publish_tab(
+                    tab["song_name"], tab["artist_name"], tab.get("content", ""),
+                    genre=genre_value, difficulty=difficulty.get(),
+                    tuning=tuning_value, capo=self.capo, version_description=note.get().strip())
+
+            def done(tab_id, err):
+                if err:
+                    self.status.set("Publish failed")
+                    messagebox.showerror("Publish failed", str(err), parent=self.root)
+                    return
+                self.status.set(f"Published as {tab_id} (pending moderation)")
+                messagebox.showinfo("Published",
+                                    "Your tab was submitted to the public server and is "
+                                    "pending moderation before it appears in search.\n\n"
+                                    f"Server tab id: {tab_id}", parent=self.root)
+            self._async(work, done)
+
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="Publish", command=confirm).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+
+    # endregion
+
+    # region PDF / JSON export
+
+    def _ask_pdf_options(self):
+        win = tk.Toplevel(self.root)
+        win.title("PDF options")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frm, text="Orientation:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        orient = tk.StringVar(value="portrait")
+        ttk.Combobox(frm, textvariable=orient, values=["portrait", "landscape"],
+                     state="readonly", width=12).grid(row=0, column=1, pady=3)
+        ttk.Label(frm, text="Font size:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        size = tk.IntVar(value=9)
+        ttk.Spinbox(frm, from_=6, to=16, textvariable=size, width=5).grid(row=1, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Columns per page:").grid(row=2, column=0, sticky=tk.W, pady=3)
+        cols = tk.IntVar(value=1)
+        ttk.Spinbox(frm, from_=1, to=4, textvariable=cols, width=5).grid(row=2, column=1, sticky=tk.W, pady=3)
+
+        result = {}
+
+        def ok():
+            result.update(orientation=orient.get(), font_size=size.get(), columns=cols.get())
+            win.destroy()
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="Export", command=ok).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+        self.root.wait_window(win)
+        return result or None
+
+    def _effective_tab(self, tab, transpose, capo):
+        out = dict(tab)
+        out["transpose"] = transpose
+        out["capo"] = capo
+        return out
+
+    def export_current_pdf(self):
+        if not self.current_tab:
+            return
+        opts = self._ask_pdf_options()
+        if not opts:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".pdf",
+                                            initialfile=f"{self.current_tab.get('song_name', 'tab')}.pdf",
+                                            filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return
+        tab = self._effective_tab(self.current_tab, self.transpose, self.capo)
+        pdf.export([tab], path, **opts)
+        self.status.set(f"Saved {path}")
+
+    def _playlist_tabs(self, playlist_id):
+        tabs = []
+        for e in self.store.list_entries(playlist_id):
+            capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
+            tabs.append(self._effective_tab(e, e["transpose"], capo))
+        return tabs
+
+    def export_playlist_pdf(self, playlist_id):
+        tabs = self._playlist_tabs(playlist_id)
+        if not tabs:
+            self.status.set("Playlist is empty")
+            return
+        opts = self._ask_pdf_options()
+        if not opts:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".pdf",
+                                            filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return
+        pdf.export(tabs, path, **opts)
+        self.status.set(f"Exported {len(tabs)} tab(s) to {path}")
+
+    def export_selected_playlist_pdf(self):
+        pid = self._selected_playlist_id()
+        if pid is None:
+            self.status.set("Select a playlist first")
+            return
+        self.export_playlist_pdf(pid)
+
+    def export_playlist_json(self, playlist_id):
+        path = filedialog.asksaveasfilename(defaultextension=".json",
+                                            filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        self.store.export_playlist_to_file(playlist_id, path)
+        self.status.set(f"Saved {path}")
+
+    def export_selected_playlist_json(self):
+        pid = self._selected_playlist_id()
+        if pid is None:
+            self.status.set("Select a playlist first")
+            return
+        self.export_playlist_json(pid)
+
+    def import_playlist_json(self):
+        path = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            self.store.import_playlist_from_file(path)
+        except Exception as ex:  # noqa: BLE001
+            messagebox.showerror("Import failed", str(ex), parent=self.root)
+            return
+        self.show_playlists()
+        self.status.set(f"Imported playlist from {path}")
+
+    # endregion
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
