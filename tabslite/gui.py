@@ -14,6 +14,11 @@ _NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
 
 CHORD_COLOR = "#1565C0"
 
+# Favorites sort options: label -> sort key ("song" / "artist" / None for the
+# order songs were added). Insertion order sets the dropdown order.
+_SORT_MODES = {"Song name": "song", "Artist": "artist", "Added order": None}
+_SORT_DEFAULT = "Song name"
+
 
 class App:
     def __init__(self, root):
@@ -90,6 +95,17 @@ class App:
         left.pack_propagate(False)
         self.list_title = ttk.Label(left, text="", font=("TkDefaultFont", 10, "bold"))
         self.list_title.pack(side=tk.TOP, anchor=tk.W, padx=6, pady=(6, 2))
+
+        self.sort_bar = ttk.Frame(left)  # packed/unpacked per mode (favorites only)
+        ttk.Label(self.sort_bar, text="Sort:").pack(side=tk.LEFT, padx=(6, 2))
+        saved_sort = self.store.get_setting("fav_sort")
+        self.sort_var = tk.StringVar(
+            value=saved_sort if saved_sort in _SORT_MODES else _SORT_DEFAULT)
+        sort_box = ttk.Combobox(self.sort_bar, textvariable=self.sort_var,
+                                values=list(_SORT_MODES), state="readonly", width=14)
+        sort_box.pack(side=tk.LEFT)
+        sort_box.bind("<<ComboboxSelected>>", self._on_sort_change)
+
         self.tree = ttk.Treeview(left, show="tree", selectmode="extended")
         self.tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
@@ -188,6 +204,7 @@ class App:
         if not query:
             return
         self.mode = "search"
+        self.sort_bar.pack_forget()
         self.list_title.config(text=f'Search: "{query}"')
         self._set_left_buttons([])
         self._clear_tree()
@@ -211,12 +228,30 @@ class App:
     def show_favorites(self):
         self.mode = "favorites"
         self.list_title.config(text="Favorites")
+        self.sort_bar.pack(side=tk.TOP, anchor=tk.W, pady=(0, 4), before=self.tree)
         self._set_left_buttons([
             ("Remove", self.delete_selected_entries),
             ("Print", self.print_selected),
             ("JSON", lambda: self.export_playlist_json(FAVORITES_ID)),
         ])
         self._populate_entries(FAVORITES_ID)
+
+    def _on_sort_change(self, _event=None):
+        self.store.set_setting("fav_sort", self.sort_var.get())
+        if self.mode == "favorites":
+            self._populate_entries(FAVORITES_ID)
+
+    def _sorted_for_favorites(self, entries):
+        """Order favorites entries by the selected sort (by song or artist name,
+        each with the other as a tiebreak); other orders keep the stored order."""
+        key = _SORT_MODES.get(self.sort_var.get())
+        if key == "song":
+            return sorted(entries, key=lambda e: ((e["song_name"] or "").lower(),
+                                                  (e["artist_name"] or "").lower()))
+        if key == "artist":
+            return sorted(entries, key=lambda e: ((e["artist_name"] or "").lower(),
+                                                  (e["song_name"] or "").lower()))
+        return list(entries)
 
     @staticmethod
     def _entry_label(e):
@@ -226,11 +261,15 @@ class App:
 
     def _populate_entries(self, playlist_id):
         self._clear_tree()
-        for e in self.store.list_entries(playlist_id):
+        entries = self.store.list_entries(playlist_id)
+        if playlist_id == FAVORITES_ID:
+            entries = self._sorted_for_favorites(entries)
+        for e in entries:
             self.tree.insert("", tk.END, iid=f"e-{e['entry_id']}", text=self._entry_label(e))
 
     def show_playlists(self):
         self.mode = "playlists"
+        self.sort_bar.pack_forget()
         self.list_title.config(text="Playlists")
         self._set_left_buttons([
             ("New", self.new_playlist),
@@ -738,8 +777,11 @@ class App:
         self._export_tabs_pdf([tab], self.current_tab.get("song_name", "tab"))
 
     def _playlist_tabs(self, playlist_id):
+        entries = self.store.list_entries(playlist_id)
+        if playlist_id == FAVORITES_ID:
+            entries = self._sorted_for_favorites(entries)
         tabs = []
-        for e in self.store.list_entries(playlist_id):
+        for e in entries:
             capo = e["capo_override"] if e["capo_override"] is not None else e["capo"]
             tabs.append(self._effective_tab(e, e["transpose"], capo))
         return tabs
