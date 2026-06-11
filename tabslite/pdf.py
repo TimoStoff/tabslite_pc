@@ -6,10 +6,13 @@ keeping each chord line glued above its lyric line.
 """
 
 import io
+import os
 from xml.sax.saxutils import escape
 
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (BaseDocTemplate, Frame, KeepTogether,
                                 NextPageTemplate, PageBreak, PageTemplate,
                                 Paragraph, Spacer, XPreformatted)
@@ -20,8 +23,32 @@ from . import tabparser
 CHORD_COLOR = "#1565C0"
 _MARGIN = 15 * mm
 _COL_GAP = 8 * mm
+_CHAR_W = 0.6  # monospace advance width as a fraction of the font size
+
+# A bundled Unicode monospace font, so accented lyrics (Romanian ă/ș/ț, etc.)
+# render instead of falling back to Courier's missing-glyph box. Falls back to
+# the built-in Type1 fonts if registration fails for any reason.
+_FONT_DIR = os.path.join(os.path.dirname(__file__), "assets", "fonts")
 _MONO = "Courier"
-_CHAR_W = 0.6  # Courier advance width as a fraction of the font size
+_MONO_BOLD = "Courier-Bold"
+_fonts_registered = False
+
+
+def _register_fonts():
+    global _fonts_registered, _MONO, _MONO_BOLD
+    if _fonts_registered:
+        return
+    _fonts_registered = True
+    try:
+        pdfmetrics.registerFont(TTFont("DejaVuSansMono",
+                                       os.path.join(_FONT_DIR, "DejaVuSansMono.ttf")))
+        pdfmetrics.registerFont(TTFont("DejaVuSansMono-Bold",
+                                       os.path.join(_FONT_DIR, "DejaVuSansMono-Bold.ttf")))
+        pdfmetrics.registerFontFamily("DejaVuSansMono", normal="DejaVuSansMono",
+                                      bold="DejaVuSansMono-Bold")
+        _MONO, _MONO_BOLD = "DejaVuSansMono", "DejaVuSansMono-Bold"
+    except Exception:
+        pass  # keep the Courier fallback
 
 # Autofit search bounds: per song, pick a font size in [MIN, MAX] and 1..3
 # columns so the song fills its page(s) as closely as possible.
@@ -103,15 +130,15 @@ def _styles_for(font_size):
                               leading=leading, spaceBefore=0, spaceAfter=0)
     lyric_st = ParagraphStyle("lyric", fontName=_MONO, fontSize=font_size,
                               leading=leading, spaceBefore=0, spaceAfter=0)
-    title_st = ParagraphStyle("title", fontName="Helvetica-Bold",
+    title_st = ParagraphStyle("title", fontName=_MONO_BOLD,
                               fontSize=font_size + 5, leading=(font_size + 6))
-    sub_st = ParagraphStyle("sub", fontName="Helvetica",
+    sub_st = ParagraphStyle("sub", fontName=_MONO,
                             fontSize=font_size + 1, leading=(font_size + 3),
                             textColor="#555555")
-    meta_st = ParagraphStyle("meta", fontName="Helvetica-Bold",
+    meta_st = ParagraphStyle("meta", fontName=_MONO_BOLD,
                              fontSize=font_size, leading=(font_size + 2),
                              textColor=CHORD_COLOR)
-    header_st = ParagraphStyle("section", fontName="Helvetica-Bold",
+    header_st = ParagraphStyle("section", fontName=_MONO_BOLD,
                                fontSize=font_size + 1, leading=(font_size + 3),
                                textColor="#333333")
     return (title_st, sub_st, meta_st, header_st, chord_st, lyric_st)
@@ -132,6 +159,7 @@ def _make_frames(page_size, columns):
 
 def _count_pages(tab, page_size, font_size, columns):
     """Render one tab in isolation and report how many pages it takes."""
+    _register_fonts()
     page_width, _ = page_size
     max_chars = _column_chars(page_width, font_size, columns)
     doc = BaseDocTemplate(io.BytesIO(), pagesize=page_size,
@@ -142,12 +170,13 @@ def _count_pages(tab, page_size, font_size, columns):
     return doc.page
 
 
-def _autofit_for_tab(tab, page_size):
+def _autofit_for_tab(tab, page_size, min_font=_AUTOFIT_MIN, max_font=_AUTOFIT_MAX,
+                     max_cols=_AUTOFIT_MAX_COLS):
     """Pick (font_size, columns) so a single tab fills its page(s) nicely.
 
-    Short songs grow toward one wide column at the largest font (<= _AUTOFIT_MAX);
-    long songs are compressed by adding columns and/or shrinking the font (down to
-    _AUTOFIT_MIN) to use the fewest pages possible.
+    Short songs grow toward one wide column at the largest font (<= max_font);
+    long songs are compressed by adding columns (up to max_cols) and/or shrinking
+    the font (down to min_font) to use the fewest pages possible.
     """
     cache = {}
 
@@ -157,10 +186,10 @@ def _autofit_for_tab(tab, page_size):
             cache[key] = _count_pages(tab, page_size, font_size, columns)
         return cache[key]
 
-    # Fits on one page already: keep a single column and grow the font to fill it.
-    if pages(_DEFAULT_FONT, 1) <= 1:
-        font_size = _DEFAULT_FONT
-        while font_size < _AUTOFIT_MAX and pages(font_size + 1, 1) <= 1:
+    # Fits on one page in a single column: grow the font to fill the page.
+    if pages(min_font, 1) <= 1:
+        font_size = min_font
+        while font_size < max_font and pages(font_size + 1, 1) <= 1:
             font_size += 1
         return font_size, 1
 
@@ -168,10 +197,10 @@ def _autofit_for_tab(tab, page_size):
     # then the fewest columns. For each column count the fewest pages is reached at
     # the smallest font, so grow the font only while the page count holds.
     best = None  # ((pages, -font, columns), (font, columns))
-    for columns in range(1, _AUTOFIT_MAX_COLS + 1):
-        fewest = pages(_AUTOFIT_MIN, columns)
-        font_size = _AUTOFIT_MIN
-        while font_size < _AUTOFIT_MAX and pages(font_size + 1, columns) <= fewest:
+    for columns in range(1, max_cols + 1):
+        fewest = pages(min_font, columns)
+        font_size = min_font
+        while font_size < max_font and pages(font_size + 1, columns) <= fewest:
             font_size += 1
         key = (fewest, -font_size, columns)
         if best is None or key < best[0]:
@@ -179,19 +208,27 @@ def _autofit_for_tab(tab, page_size):
     return best[1]
 
 
-def export(tabs, path, orientation="portrait", font_size=9, columns=1, autofit=False):
+def export(tabs, path, orientation="portrait", font_size=9, columns=1, autofit=False,
+           autofit_min=_AUTOFIT_MIN, autofit_max=_AUTOFIT_MAX,
+           autofit_max_cols=_AUTOFIT_MAX_COLS):
     """Render `tabs` (a list of tab dicts) into a PDF at `path`.
 
     Each tab dict needs song_name, artist_name, content and optionally
     capo / transpose / tuning. Each tab starts on a new page. With `autofit`,
-    the font size and column count are chosen per song to fill its page(s),
-    ignoring the `font_size` / `columns` arguments.
+    the font size (within [autofit_min, autofit_max]) and column count (up to
+    autofit_max_cols) are chosen per song to fill its page(s), ignoring the
+    `font_size` / `columns` arguments.
     """
+    _register_fonts()
     page_size = landscape(A4) if orientation == "landscape" else A4
     page_width, _ = page_size
     columns = max(1, int(columns))
+    autofit_min = max(4, int(autofit_min))
+    autofit_max = max(autofit_min, int(autofit_max))
+    autofit_max_cols = max(1, int(autofit_max_cols))
 
-    settings = [_autofit_for_tab(tab, page_size) if autofit else (font_size, columns)
+    settings = [_autofit_for_tab(tab, page_size, autofit_min, autofit_max, autofit_max_cols)
+                if autofit else (font_size, columns)
                 for tab in tabs]
 
     # One page template per distinct column count, with the first tab's layout

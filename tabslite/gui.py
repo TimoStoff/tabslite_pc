@@ -665,20 +665,38 @@ class App:
         cols_box.grid(row=2, column=1, sticky=tk.W, pady=3)
 
         autofit = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm, text="Autofit font & columns to page",
+                        variable=autofit, command=lambda: toggle_autofit()).grid(
+                            row=3, column=0, columnspan=2, sticky=tk.W, pady=(8, 2))
+
+        ttk.Label(frm, text="Autofit min font:").grid(row=4, column=0, sticky=tk.W, pady=3)
+        af_min = tk.IntVar(value=pdf._AUTOFIT_MIN)
+        af_min_box = ttk.Spinbox(frm, from_=4, to=16, textvariable=af_min, width=5)
+        af_min_box.grid(row=4, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Autofit max font:").grid(row=5, column=0, sticky=tk.W, pady=3)
+        af_max = tk.IntVar(value=pdf._AUTOFIT_MAX)
+        af_max_box = ttk.Spinbox(frm, from_=4, to=16, textvariable=af_max, width=5)
+        af_max_box.grid(row=5, column=1, sticky=tk.W, pady=3)
+        ttk.Label(frm, text="Autofit max columns:").grid(row=6, column=0, sticky=tk.W, pady=3)
+        af_cols = tk.IntVar(value=pdf._AUTOFIT_MAX_COLS)
+        af_cols_box = ttk.Spinbox(frm, from_=1, to=4, textvariable=af_cols, width=5)
+        af_cols_box.grid(row=6, column=1, sticky=tk.W, pady=3)
 
         def toggle_autofit():
-            state = "disabled" if autofit.get() else "normal"
-            size_box.config(state=state)
-            cols_box.config(state=state)
-        ttk.Checkbutton(frm, text="Autofit font & columns to page",
-                        variable=autofit, command=toggle_autofit).grid(
-                            row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+            on = autofit.get()
+            for box in (size_box, cols_box):
+                box.config(state="disabled" if on else "normal")
+            for box in (af_min_box, af_max_box, af_cols_box):
+                box.config(state="normal" if on else "disabled")
+        toggle_autofit()  # autofit fields start disabled (autofit off by default)
 
         result = {}
 
         def ok():
             result.update(orientation=orient.get(), font_size=size.get(),
-                          columns=cols.get(), autofit=autofit.get())
+                          columns=cols.get(), autofit=autofit.get(),
+                          autofit_min=af_min.get(), autofit_max=af_max.get(),
+                          autofit_max_cols=af_cols.get())
             win.destroy()
         bar = ttk.Frame(win, padding=8)
         bar.pack(fill=tk.X)
