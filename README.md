@@ -21,6 +21,9 @@ tab content. No account or API key setup is needed.
 - **Bulk export** an entire playlist or all favorites to a single PDF.
 - **Create your own tabs** (stored locally), then favorite, transpose, and print
   them like any other.
+- **Push to Web** — publish a tab you created to the public TabsLite server
+  (artist → song → tab, submitted as *pending* for moderation, same as the
+  Android app).
 
 ## Setup
 
@@ -46,6 +49,15 @@ In the **New Tab** dialog, write lyrics normally and put chords in square
 brackets inline, e.g. `[Am]Hello [G]world`. Put a section label on its own line
 in brackets, e.g. `[Verse 1]`. Created tabs are saved locally and added to
 Favorites.
+
+## Publishing tabs
+
+For a tab you created, open it and click **Push to Web**. Pick a genre,
+difficulty and tuning, then confirm. The app reuses an existing artist/song by
+name if one exists, otherwise creates them, and submits the tab with
+`status: "pending"`. Like the Android app, this goes through server-side
+moderation before it shows up in search, and it cannot be deleted from the
+client.
 
 ## Data location
 
