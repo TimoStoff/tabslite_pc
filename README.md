@@ -24,6 +24,23 @@ tab content. No account or API key setup is needed.
 - **Push to Web** — publish a tab you created to the public TabsLite server
   (artist → song → tab, submitted as *pending* for moderation, same as the
   Android app).
+- **Multi-select** in the Favorites/Playlists lists to remove or print several
+  songs at once (Ctrl/Shift-click).
+- **Import Android backups** — reads the TabsLite Android backup JSON
+  (`{"playlists": [...]}`), merging into existing playlists by name and skipping
+  duplicates; missing tab content is downloaded in the background.
+- **Font picker** — choose among bundled monospace fonts (DejaVu Sans Mono,
+  JetBrains Mono, Source Code Pro, Ubuntu Mono, Liberation Mono); the choice is
+  remembered.
+
+## Fonts
+
+Conda's Tk is built without Xft and can't see system (fontconfig) fonts, so it
+otherwise falls back to a core font that lacks accented glyphs (ß, ä, é …). The
+app bundles a few monospace TTFs (`tabslite/assets/fonts/`) and registers them
+with the X server's font path at startup via `mkfontscale`/`xset` (part of the
+`x11-xserver-utils` and `xfonts-utils` packages, normally present on Ubuntu).
+If that ever fails, it falls back to the best available system monospace font.
 
 ## Setup
 

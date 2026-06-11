@@ -38,13 +38,28 @@ class App:
 
     def _setup_fonts(self):
         """Use a monospace font that renders accented characters everywhere."""
-        self.mono_family = fonts.choose_mono_family()
+        self.font_options = fonts.available_families()
+        saved = self.store.get_setting("font")
+        family = saved if saved in self.font_options else self.font_options[0]
+        self._apply_font(family)
+
+    def _apply_font(self, family):
+        self.mono_family = family
         for name in _NAMED_FONTS:
             try:
-                tkfont.nametofont(name).configure(family=self.mono_family)
+                tkfont.nametofont(name).configure(family=family)
             except tk.TclError:
                 pass
-        ttk.Style().configure("Treeview", font=(self.mono_family, 10))
+        ttk.Style().configure("Treeview", font=(family, 10))
+        if hasattr(self, "text"):  # live update when changed from the dropdown
+            self.text.configure(font=(family, 11))
+            self.text.tag_configure("chord", foreground=CHORD_COLOR, font=(family, 11, "bold"))
+            self.text.tag_configure("header", foreground="#333333", font=(family, 11, "bold"))
+
+    def _on_font_change(self, _event=None):
+        family = self.font_var.get()
+        self._apply_font(family)
+        self.store.set_setting("font", family)
 
     # region layout
 
@@ -59,6 +74,13 @@ class App:
         ttk.Button(bar, text="Favorites", command=self.show_favorites).pack(side=tk.LEFT, padx=2)
         ttk.Button(bar, text="Playlists", command=self.show_playlists).pack(side=tk.LEFT, padx=2)
         ttk.Button(bar, text="New Tab", command=self.new_tab).pack(side=tk.LEFT, padx=2)
+
+        self.font_var = tk.StringVar(value=self.mono_family)
+        font_box = ttk.Combobox(bar, textvariable=self.font_var, values=self.font_options,
+                                state="readonly", width=18)
+        font_box.pack(side=tk.RIGHT)
+        font_box.bind("<<ComboboxSelected>>", self._on_font_change)
+        ttk.Label(bar, text="Font:").pack(side=tk.RIGHT, padx=(0, 4))
 
     def _build_panes(self):
         panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)

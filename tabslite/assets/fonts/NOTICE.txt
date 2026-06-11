@@ -1,0 +1,14 @@
+Bundled monospace fonts and their licenses:
+
+- DejaVu Sans Mono        Bitstream Vera / DejaVu license (permissive, free)
+                          https://dejavu-fonts.github.io/  (see LICENSE-DejaVu.txt)
+- JetBrains Mono          SIL Open Font License 1.1
+                          https://github.com/JetBrains/JetBrainsMono
+- Source Code Pro         SIL Open Font License 1.1
+                          https://github.com/adobe-fonts/source-code-pro
+- Ubuntu Mono             Ubuntu Font Licence 1.0
+                          https://design.ubuntu.com/font
+- Liberation Mono         SIL Open Font License 1.1
+                          https://github.com/liberationfonts/liberation-fonts
+
+All are redistributable. Each font's full license is available at the URL above.

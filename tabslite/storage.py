@@ -40,6 +40,7 @@ class Store:
             playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
             tab_id TEXT REFERENCES tabs(tab_id), transpose INTEGER DEFAULT 0,
             capo INTEGER, position INTEGER);
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
         """)
         cur = self.db.execute("SELECT 1 FROM playlists WHERE id=?", (FAVORITES_ID,))
         if cur.fetchone() is None:
@@ -49,6 +50,19 @@ class Store:
 
     def close(self):
         self.db.close()
+
+    # region settings
+
+    def get_setting(self, key, default=None):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key, value):
+        self.db.execute("INSERT INTO settings(key, value) VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.db.commit()
+
+    # endregion
 
     # region tabs
 
