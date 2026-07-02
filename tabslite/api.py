@@ -147,6 +147,78 @@ def fetch_tab_content(tab_id):
 
 # endregion
 
+# region Firestore chord fingerings
+
+def _fs_deep(value):
+    """Recursively unwrap a Firestore typed value (scalars, arrays and maps)."""
+    if not isinstance(value, dict):
+        return value
+    for key, val in value.items():
+        if key == "arrayValue":
+            return [_fs_deep(v) for v in val.get("values", [])]
+        if key == "mapValue":
+            return {k: _fs_deep(v) for k, v in val.get("fields", {}).items()}
+        return _fs_value(value)
+    return None
+
+
+def _parse_variation(var):
+    """Turn one Firestore variation map into a plain fingering dict.
+
+    `frets`/`fingers` are indexed 0..n-1 where index 0 is the highest string
+    (high E on a guitar); a fret of -1 means muted, 0 means open. `fret` is the
+    base/position fret for voicings played up the neck. `capos` are barres.
+    """
+    return {
+        "id": var.get("id", ""),
+        "fret": int(var.get("fret", 0) or 0),
+        "frets": [int(x) for x in var.get("frets", [])],
+        "fingers": [int(x) for x in var.get("fingers", [])],
+        "capos": [{"fret": int(c.get("fret", 0)),
+                   "start": int(c.get("startString", 0)),
+                   "last": int(c.get("lastString", 0)),
+                   "finger": int(c.get("finger", 0))}
+                  for c in var.get("listCapos", [])],
+    }
+
+
+def fetch_chord_variations(chord_names, instrument="guitar", tuning="E A D G B E"):
+    """Fetch chord fingering charts from the public Firestore project.
+
+    Mirrors the Android app's `chordVariations/{instrument}/{tuning}` collection.
+    Returns a dict mapping each found chord name to a list of fingering dicts (see
+    `_parse_variation`). Names with no chart on the server are simply absent.
+    """
+    names = list(dict.fromkeys(n for n in chord_names if n))  # de-dupe, keep order
+    if not names:
+        return {}
+    base = (f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT}"
+            f"/databases/(default)/documents/chordVariations/{instrument}"
+            f":runQuery?key={FIREBASE_API_KEY}")
+    result = {}
+    # Firestore IN filters take at most 30 values, so query in chunks.
+    for i in range(0, len(names), 30):
+        chunk = names[i:i + 30]
+        body = {"structuredQuery": {
+            "from": [{"collectionId": tuning}],
+            "where": {"fieldFilter": {
+                "field": {"fieldPath": "chord"}, "op": "IN",
+                "value": {"arrayValue": {"values": [
+                    {"stringValue": n} for n in chunk]}}}},
+        }}
+        data = _request(base, headers={"Content-Type": "application/json"},
+                        data=json.dumps(body).encode())
+        for row in data:
+            doc = row.get("document")
+            if not doc:
+                continue
+            f = doc["fields"]
+            name = _fs_value(f.get("chord")) or doc["name"].rsplit("/", 1)[-1]
+            result[name] = [_parse_variation(v) for v in _fs_deep(f.get("variations")) or []]
+    return result
+
+# endregion
+
 # region Firestore publishing (push a user-created tab to the public server)
 
 _FS_DOCS = (f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT}"

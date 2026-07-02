@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import tkinter.font as tkfont
 
-_ASSET_FONTS = os.path.join(os.path.dirname(__file__), "assets", "fonts")
+from . import asset_path
+
+_ASSET_FONTS = asset_path("fonts")
 _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "tabslitepc", "fonts")
 
 # Curated, preference-ordered list of bundled families (the dropdown shows these).

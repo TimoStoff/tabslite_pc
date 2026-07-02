@@ -19,6 +19,16 @@ CHORD_COLOR = "#1565C0"
 _SORT_MODES = {"Song name": "song", "Artist": "artist", "Added order": None}
 _SORT_DEFAULT = "Song name"
 
+# Semitone index of each chord root, for ordering a chord sheet chromatically.
+_CHORD_SEMITONE = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4,
+                   "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9,
+                   "A#": 10, "Bb": 10, "B": 11}
+
+
+def _chord_sort_key(name):
+    root = name[:2] if name[:2] in _CHORD_SEMITONE else name[:1]
+    return (_CHORD_SEMITONE.get(root, 99), name)
+
 
 class App:
     def __init__(self, root):
@@ -232,6 +242,7 @@ class App:
         self._set_left_buttons([
             ("Remove", self.delete_selected_entries),
             ("Print", self.print_selected),
+            ("Chords", self.chord_sheet_selected),
             ("JSON", lambda: self.export_playlist_json(FAVORITES_ID)),
         ])
         self._populate_entries(FAVORITES_ID)
@@ -277,6 +288,7 @@ class App:
             ("Import", self.import_playlist_json),
             ("Remove", self.delete_selected_entries),
             ("Print", self.print_selected),
+            ("Chords", self.chord_sheet_selected),
             ("JSON", self.export_selected_playlist_json),
         ])
         self._clear_tree()
@@ -352,6 +364,76 @@ class App:
             self.status.set("Select songs (or a playlist) to print")
             return
         self.export_playlist_pdf(pid)
+
+    # region chord cheat sheet
+
+    @staticmethod
+    def _collect_chords(tabs):
+        """Distinct chord names used across `tabs`, each tab's transpose applied,
+        ordered chromatically by root then name."""
+        names, seen = [], set()
+        for t in tabs:
+            content = tabparser.apply_transpose(
+                tabparser.normalize(t.get("content", "")), t.get("transpose", 0))
+            for ch in tabparser.chords_used(content):
+                if ch not in seen:
+                    seen.add(ch)
+                    names.append(ch)
+        names.sort(key=_chord_sort_key)
+        return names
+
+    def _chord_sheet_for_tabs(self, tabs, title):
+        names = self._collect_chords(tabs)
+        if not names:
+            self.status.set("No chords found in the selected songs")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".pdf",
+                                            initialfile="chords.pdf",
+                                            filetypes=[("PDF", "*.pdf")])
+        if not path:
+            return
+        self.status.set(f"Fetching {len(names)} chord chart(s)…")
+
+        def done(variations, err):
+            if err:
+                self.status.set(f"Couldn't fetch chord charts: {err}")
+                return
+            entries = [{"name": n, "variation": (variations.get(n) or [None])[0]}
+                       for n in names]
+            try:
+                pdf.export_chord_sheet(entries, path, title=title)
+            except Exception as ex:  # noqa: BLE001 - surfaced to the user
+                self.status.set(f"Chord sheet export failed: {ex}")
+                return
+            missing = sum(1 for e in entries if not e["variation"])
+            msg = f"Chord sheet with {len(entries)} chord(s) saved to {path}"
+            if missing:
+                msg += f" — {missing} had no chart on the server"
+            self.status.set(msg)
+        self._async(lambda: api.fetch_chord_variations(names), done)
+
+    def chord_sheet_selected(self):
+        """Build a chord cheat sheet from the selected songs, or, if none are
+        selected, from the whole current playlist / favorites."""
+        tabs = []
+        for entry_id in self._selected_entry_ids():
+            e = self.store.get_entry(entry_id)
+            if e:
+                tabs.append(self._effective_tab(e, e["transpose"], e["capo"]))
+        if tabs:
+            self._chord_sheet_for_tabs(tabs, "Chord Sheet")
+            return
+        pid = self._selected_playlist_id()
+        if pid is None and self.mode == "favorites":
+            pid = FAVORITES_ID
+        if pid is None:
+            self.status.set("Select songs (or a playlist) for a chord sheet")
+            return
+        name = next((p["name"] for p in self.store.list_playlists() if p["id"] == pid),
+                    "Playlist")
+        self._chord_sheet_for_tabs(self._playlist_tabs(pid), f"{name} — Chord Sheet")
+
+    # endregion
 
     # endregion
 

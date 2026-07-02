@@ -19,6 +19,10 @@ tab content. No account or API key setup is needed.
 - **Print to PDF** with portrait/landscape, adjustable font size, and an
   *n*-columns-per-page layout (long lines wrap to the column width).
 - **Bulk export** an entire playlist or all favorites to a single PDF.
+- **Chord cheat sheet** — print a one-page-or-more PDF of fingering charts for
+  every distinct chord used in a playlist or your favorites (the *Chords*
+  button), with each chord's transpose applied. Fingerings come from the same
+  Firestore chart data the Android app shows when you tap a chord.
 - **Create your own tabs** (stored locally), then favorite, transpose, and print
   them like any other.
 - **Push to Web** — publish a tab you created to the public TabsLite server
@@ -59,6 +63,28 @@ pip install -r requirements.txt
 conda activate tabslitepc
 python main.py
 ```
+
+## Building a standalone executable
+
+[PyInstaller](https://pyinstaller.org) bundles Python, Tk, reportlab and the
+fonts into a single self-contained executable (no Python install needed to run
+it):
+
+```bash
+pip install pyinstaller
+pyinstaller tabslitepc.spec        # -> dist/TabsLitePC (or TabsLitePC.exe)
+```
+
+PyInstaller cannot cross-compile, so each platform's binary must be built on
+that platform. The [`Build standalone binaries`](.github/workflows/build.yml)
+GitHub Actions workflow does this automatically for Linux, macOS and Windows:
+run it manually from the Actions tab to get downloadable artifacts, or push a
+`vX.Y.Z` tag to also attach the binaries to a GitHub Release.
+
+> The bundled-font registration in `fonts.py` is a Linux/conda-Tk workaround; on
+> macOS and Windows those calls no-op and Tk uses its own fonts. PDF export is
+> unaffected — it registers the bundled DejaVu Sans Mono with reportlab directly,
+> so exported PDFs render identically on all three platforms.
 
 ## Creating tabs
 
